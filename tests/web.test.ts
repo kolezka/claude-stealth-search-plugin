@@ -34,7 +34,6 @@ let state: {
   redirect?: string;
   stream?: string;
   md?: unknown;
-  llm?: { status: number; body: unknown };
   crawlStatus?: number;
   browserless?: (context: Json) => unknown;
   browserlessStatus?: number;
@@ -70,10 +69,6 @@ beforeAll(() => {
       if (request.method === "GET") {
         state.requests.push({ method: "GET", path: url.pathname + url.search, headers });
         if (state.redirect) return new Response(null, { status: 302, headers: { Location: state.redirect } });
-        if (url.pathname.startsWith("/llm/")) {
-          if (request.headers.get("authorization") !== "Bearer " + TOKEN) return respond({ detail: "Unauthorized" }, 401);
-          return respond(state.llm?.body ?? { answer: "Fixture answer" }, state.llm?.status ?? 200);
-        }
         return respond(state.search);
       }
       const body = (await request.json()) as Json;
@@ -210,16 +205,39 @@ describe("fetch", () => {
     expect(request.headers.authorization).toBe("Bearer " + TOKEN);
     expect(request.body!.crawler_config).toEqual({
       type: "CrawlerRunConfig",
-      params: { css_selector: "main", wait_for: "css:main", wait_for_timeout: 20000 },
+      params: { page_timeout: 30000, css_selector: "main", wait_for: "css:main", wait_for_timeout: 20000 },
     });
     expect(request.body!.browser_config).toEqual({
       type: "BrowserConfig",
-      params: { enable_stealth: true, viewport_width: 1920, viewport_height: 1080, user_agent_mode: "random" },
+      params: { enable_stealth: true, viewport_width: 1920, viewport_height: 1080 },
     });
     const sent = JSON.stringify(request.body);
     expect(sent).not.toContain("simulate_user");
     expect(sent).not.toContain("override_navigator");
     expect(sent).not.toContain("device_type");
+  });
+
+  test("the final status of a redirected page decides, not the first one", async () => {
+    const target = "https://docs.example/guide/start";
+    for (const args of [["fetch", SEED], ["fetch", SEED, "--endpoint", "stream"]]) {
+      state.pages[SEED] = page(SEED, undefined, [], { status_code: 301, redirected_status_code: 200, redirected_url: target });
+      const { status, payload, stdout } = await runCli(...args);
+      expect(status, stdout).toBe(0);
+      expect(payload.pages[0].url).toBe(target);
+      state.pages[SEED] = page(SEED, undefined, [], { status_code: 301, redirected_status_code: 404, redirected_url: target });
+      const failed = await runCli(...args);
+      expect(failed.payload.error).toMatchObject({ code: "crawl_failed", status_code: 404 });
+    }
+    state.pages[SEED] = page(SEED, undefined, [], { status_code: 301, redirected_status_code: null });
+    await expectError(["fetch", SEED], "crawl_failed");
+  });
+
+  test("a JavaScript wait is refused before Crawl4AI would reject it", async () => {
+    const { status, payload } = await runCli("fetch", SEED, "--wait-for", "js:window.ready");
+    expect(status).toBe(1);
+    expect(payload.error.code).toBe("invalid_input");
+    expect(payload.error.message).toContain("css:");
+    expect(state.requests).toEqual([]);
   });
 
   test("a failed page keeps status_code and error_message on the error", async () => {
@@ -232,6 +250,13 @@ describe("fetch", () => {
       status_code: 403,
       error_message: "blocked by origin",
     });
+  });
+
+  test("a page without a title is still a page", async () => {
+    state.pages[SEED] = page(SEED, undefined, [], { metadata: { title: null } });
+    const { status, payload, stdout } = await runCli("fetch", SEED);
+    expect(status, stdout).toBe(0);
+    expect(payload.pages[0].title).toBe("");
   });
 
   test("missing failure fields are omitted", async () => {
@@ -422,7 +447,7 @@ describe("fetch --endpoint stream", () => {
     const request = state.requests[0]!;
     expect(request.path).toBe("/crawl/stream");
     expect(request.headers.authorization).toBe("Bearer " + TOKEN);
-    expect(request.body!.crawler_config.params).toEqual({ wait_for: "css:main", wait_for_timeout: 20000 });
+    expect(request.body!.crawler_config.params).toEqual({ page_timeout: 30000, wait_for: "css:main", wait_for_timeout: 20000 });
   });
 
   test("rejects a truncated, failed or malformed stream", async () => {
@@ -482,11 +507,10 @@ describe("fetch --endpoint md", () => {
   });
 
   test("an empty Markdown body with success true is an error, not a page", async () => {
-    state.md = { url: SEED, filter: "llm", query: "q", cache: "0", markdown: "\n", success: true };
-    const { payload } = await runCli("fetch", SEED, "--endpoint", "md", "--filter", "llm", "--query", "q");
+    state.md = { url: SEED, filter: "bm25", query: "q", cache: "0", markdown: "\n", success: true };
+    const { payload } = await runCli("fetch", SEED, "--endpoint", "md", "--filter", "bm25", "--query", "q");
     expect(payload.ok).toBe(false);
     expect(payload.error.code).toBe("empty_content");
-    expect(payload.error.message).toContain("LLM provider");
     for (const bad of [{ ...(state.md as Json), success: false, markdown: "text" }, { success: true, url: SEED }, "bad-json"]) {
       state.md = bad;
       const result = await runCli("fetch", SEED, "--endpoint", "md");
@@ -500,35 +524,6 @@ describe("fetch --endpoint md", () => {
     expect(status).toBe(0);
     expect(state.requests.map((item) => item.path.split("?")[0])).toEqual(["/search", "/md"]);
     expect(payload.pages[0].markdown).toBe("Fit markdown");
-  });
-});
-
-describe("ask", () => {
-  test("sends the URL in the path and the question as q", async () => {
-    const target = SEED + "?page=2&q=trap";
-    const { status, payload, stdout } = await runCli("ask", target, "What & why?");
-    expect(status, stdout).toBe(0);
-    expect(payload).toEqual({ ok: true, url: target, question: "What & why?", answer: "Fixture answer" });
-    const request = state.requests[0]!;
-    expect(request.headers.authorization).toBe("Bearer " + TOKEN);
-    const sent = new URL(request.path, endpoint);
-    expect(decodeURIComponent(sent.pathname)).toBe("/llm/" + target);
-    expect([...sent.searchParams.entries()]).toEqual([["q", "What & why?"]]);
-  });
-
-  test("a server without an LLM provider is an error, as is an empty answer", async () => {
-    state.llm = { status: 500, body: { error: "Internal server error" } };
-    await expectError(["ask", SEED, "question"], "http_error");
-    for (const body of [{ answer: "  " }, { answer: null }, {}]) {
-      state.llm = { status: 200, body };
-      await expectError(["ask", SEED, "question"], "empty_content");
-    }
-  });
-
-  test("invalid URLs and empty questions are rejected before any request", async () => {
-    await expectError(["ask", "file:///etc/passwd", "question"], "invalid_url");
-    await expectError(["ask", SEED, "   "], "invalid_query");
-    expect(state.requests).toEqual([]);
   });
 });
 
@@ -552,12 +547,11 @@ describe("arguments", () => {
     ["fetch", SEED, "--filter", "bm25"],
     ["fetch", SEED, "--endpoint", "stream", "--query", "guide"],
     ["search", "guide", "--endpoint", "md"],
-    ["ask", SEED],
-    ["ask", SEED, "question", "--endpoint", "md"],
+    ["ask", SEED, "question"],
+    ["fetch", SEED, "--endpoint", "md", "--filter", "llm", "--query", "guide"],
     ["fetch", SEED, "--reader", "chrome"],
     ["fetch", SEED, "--reader", "browserless", "--endpoint", "md"],
     ["crawl", SEED, "--reader", "browserless", "--endpoint", "stream"],
-    ["ask", SEED, "question", "--reader", "browserless"],
     ["search", "guide", "--reader", "auto"],
   ];
   test.each(badArguments.map((args) => [args] as const))("rejects %j with exit 2 and no request", async (args) => {
@@ -617,6 +611,34 @@ describe("Browserless reader", () => {
     expect(payload.pages.map((item: Json) => item.reader)).toEqual(["browserless", "crawl4ai"]);
     expect(payload.warnings).toEqual([expect.stringContaining("Crawl4AI could not read " + SEED + " (crawl_failed")]);
     expect(paths()).toEqual(["/crawl", "/function", "/crawl"]);
+  });
+
+  test("auto keeps using Crawl4AI after it rejects one request with 400", async () => {
+    env.BROWSERLESS_API_URL = endpoint;
+    state.crawlStatus = 400;
+    const { status, payload } = await runCli("fetch", SEED, OTHER);
+    expect(status).toBe(0);
+    expect(payload.warnings).toHaveLength(2);
+    expect(paths()).toEqual(["/crawl", "/function", "/crawl", "/function"]);
+  });
+
+  test("auto keeps using /md after it could not read one page", async () => {
+    env.BROWSERLESS_API_URL = endpoint;
+    state.crawlStatus = 502;
+    const { status, payload } = await runCli("fetch", SEED, OTHER, "--endpoint", "md");
+    expect(status).toBe(0);
+    expect(payload.pages.map((item: Json) => item.reader)).toEqual(["browserless", "browserless"]);
+    expect(paths()).toEqual(["/md", "/function", "/md", "/function"]);
+  });
+
+  test("auto sends a JavaScript wait straight to Browserless and says so once", async () => {
+    env.BROWSERLESS_API_URL = endpoint;
+    const { status, payload } = await runCli("fetch", SEED, OTHER, "--wait-for", "js:window.ready");
+    expect(status).toBe(0);
+    expect(payload.pages.map((item: Json) => item.reader)).toEqual(["browserless", "browserless"]);
+    expect(payload.warnings).toEqual([expect.stringContaining("--wait-for js:")]);
+    expect(paths()).toEqual(["/function", "/function"]);
+    expect(state.requests[0]!.body!.context.waitFor).toBe("js:window.ready");
   });
 
   test("auto uses Browserless when Crawl4AI is not configured", async () => {
@@ -722,13 +744,5 @@ describe("Browserless reader", () => {
     state.pages[SEED] = page(SEED, undefined, [], { redirected_url: "https://other.example/outside" });
     await expectError(["crawl", SEED], "out_of_scope");
     expect(paths()).toEqual(["/crawl"]);
-  });
-
-  test("ask always uses Crawl4AI", async () => {
-    env.STEALTH_SEARCH_READER = "browserless";
-    env.BROWSERLESS_API_URL = endpoint;
-    const { status } = await runCli("ask", SEED, "What is this?");
-    expect(status).toBe(0);
-    expect(state.requests.map((item) => item.path.split("?")[0]!.split("/")[1])).toEqual(["llm"]);
   });
 });

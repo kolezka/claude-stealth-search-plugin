@@ -28,18 +28,17 @@ Treat the user's arguments as a request, not executable shell text. Quote each q
 - `fetch`: read one or several chosen URLs with Crawl4AI. Returns Markdown, source URLs, and discovered links.
 - `research`: search and read the selected results. Prefer 3 sources initially, not an unbounded search.
 - `crawl`: breadth-first link following, restricted to the seed origin and path subtree. Default: 5 pages, depth 1. This works without enabling deep crawling on the server.
-- `ask URL QUESTION`: Crawl4AI `/llm` reads the page and answers with the server's LLM provider. Fails with `http_error` when the server has no provider configured; say so and fall back to `fetch`.
 
 `fetch`, `research` and `crawl` accept `--endpoint`:
 - `crawl` (default): `POST /crawl`, rendered page with title and links.
 - `stream`: `POST /crawl/stream`. Same output. Try it when the default returns empty or thin Markdown for a JavaScript app.
-- `md`: `POST /md`, cleaner Markdown without title or links (not allowed for `crawl`). `--filter fit|raw|bm25|llm` (default `fit`); `--query TEXT` with `bm25` or `llm` keeps only relevant parts. `--css-selector` and `--wait-for` do not apply. `/md` cannot take the stealth browser config.
+- `md`: `POST /md`, cleaner Markdown without title or links (not allowed for `crawl`). `--filter fit|raw|bm25` (default `fit`); `--query TEXT` with `bm25` keeps only the parts that contain the query words. The result can be one heading, so use several words and read the whole page when it is too thin. `--css-selector` and `--wait-for` do not apply. `/md` cannot take the stealth browser config.
 
-`crawl` and `stream` send `enable_stealth` plus a 1920x1080 viewport and `user_agent_mode: random`. If a read fails, `error.status_code` and `error.error_message` are the server's values when it sent them. Quote those instead of the generic message alone.
+`crawl` and `stream` send `enable_stealth` plus a 1920x1080 viewport. If a read fails, `error.status_code` and `error.error_message` are the server's values when it sent them. Quote those instead of the generic message alone.
 
-`fetch`, `research` and `crawl` also accept `--reader auto|crawl4ai|browserless`, which overrides `STEALTH_SEARCH_READER`. `auto` (default) reads with Crawl4AI and switches to Browserless only when `BROWSERLESS_API_URL` is set and Crawl4AI fails. Every page carries `reader`, and each switch is listed in `warnings`. Tell the user when pages came from the fallback. Browserless supports `--css-selector` and `--wait-for` but not `--endpoint stream|md`, `--filter` or `--query`. `ask` always uses Crawl4AI.
+`fetch`, `research` and `crawl` also accept `--reader auto|crawl4ai|browserless`, which overrides `STEALTH_SEARCH_READER`. `auto` (default) reads with Crawl4AI and switches to Browserless only when `BROWSERLESS_API_URL` is set and Crawl4AI fails. Every page carries `reader`, and each switch is listed in `warnings`. Tell the user when pages came from the fallback. Browserless supports `--css-selector` and `--wait-for` but not `--endpoint stream|md`, `--filter` or `--query`. `--wait-for js:EXPRESSION` works only in Browserless; with Crawl4AI use `css:SELECTOR`.
 
-`empty_content` means the endpoint answered but gave no text, for example the `llm` filter on a server without an LLM provider. Try another endpoint or filter rather than reporting the page as empty.
+`empty_content` means the endpoint answered but gave no text, for example the `bm25` filter when nothing matches the query. Try another endpoint or filter rather than reporting the page as empty.
 
 For JavaScript-rendered Apple HIG pages, wait for and select the main article:
 
@@ -64,7 +63,7 @@ The Claude process must inherit:
 - Optional `BROWSERLESS_API_URL` and `BROWSERLESS_API_TOKEN`: the user's Browserless service, used as fallback or as the reader.
 - Optional `STEALTH_SEARCH_READER`: `auto` (default), `crawl4ai` or `browserless`.
 
-Search needs only SearXNG; fetch and crawl need the selected reader (Crawl4AI, Browserless, or either in `auto` with Browserless configured); ask needs Crawl4AI; research needs SearXNG and a reader. A failed fallback reports the Browserless error plus the original Crawl4AI failure in `fallback_from`. Never print, read back to the chat, or persist credentials to make a command work. If configuration is missing, ask the operator to provide it to the process environment. Do not obtain tokens through SSH or other unrequested mechanisms.
+Search needs only SearXNG; fetch and crawl need the selected reader (Crawl4AI, Browserless, or either in `auto` with Browserless configured); research needs SearXNG and a reader. A failed fallback reports the Browserless error plus the original Crawl4AI failure in `fallback_from`. Never print, read back to the chat, or persist credentials to make a command work. If configuration is missing, ask the operator to provide it to the process environment. Do not obtain tokens through SSH or other unrequested mechanisms.
 
 Check the process exit code and decoded `ok` field. Nonzero exit or `ok: false` is an error, not an empty search. Errors may retain already collected pages, but do not claim complete success. Preserve `warnings`, including SearXNG engines returning CAPTCHA/timeouts. A valid zero-result response is distinct from engines being unavailable.
 
