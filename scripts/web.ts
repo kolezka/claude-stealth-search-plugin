@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const ERROR_MESSAGE_LIMIT = 500;
-const USER_AGENT = "stealth-search-plugin/0.3.1";
+const USER_AGENT = "stealth-search-plugin/0.4.0";
 
 type Json = Record<string, unknown>;
 
@@ -26,7 +26,7 @@ type Reader = Exclude<ReaderMode, "auto">;
 
 const ENDPOINTS = ["crawl", "stream", "md"] as const;
 type Endpoint = (typeof ENDPOINTS)[number];
-const MD_FILTERS = ["fit", "raw", "bm25", "llm"] as const;
+const MD_FILTERS = ["fit", "raw", "bm25"] as const;
 type MdFilter = (typeof MD_FILTERS)[number];
 
 interface PageOptions {
@@ -37,6 +37,7 @@ interface PageOptions {
   filter?: MdFilter;
   query?: string;
   reader?: ReaderMode;
+  scope?: string; // The seed URL of a crawl. A page that ends outside it is refused.
 }
 
 export class WebError extends Error {
@@ -45,6 +46,7 @@ export class WebError extends Error {
     message: string,
     readonly context: Json = {},
     readonly details: Json = {},
+    readonly httpStatus?: number, // The service's own answer; details.status_code can be the page's.
   ) {
     super(message);
   }
@@ -151,6 +153,7 @@ async function request(url: string, service: string, token?: string, data?: unkn
         service + " returned HTTP " + response.status + ". Redirects are not followed; check the endpoint and credentials.",
         {},
         failureDetails(payload, response.status),
+        response.status,
       );
     }
     return await readCapped(response, service);
@@ -377,6 +380,13 @@ async function browserlessPage(base: string, token: string | undefined, url: str
 // Errors that say the Crawl4AI service is unusable, not that one page failed.
 const SERVICE_FAILURES = new Set(["configuration_error", "transport_error", "http_error"]);
 
+// A 400 rejects this one request (a blocked URL, a refused option), and /md answers 502 when it could
+// not read the page. The next page can still work.
+function serviceFailed(error: WebError, endpoint: Endpoint): boolean {
+  const status = error.httpStatus;
+  return SERVICE_FAILURES.has(error.code) && status !== 400 && !(endpoint === "md" && status === 502);
+}
+
 // Reads pages with the configured reader. In auto mode Browserless covers for Crawl4AI,
 // and every switch is recorded in warnings and in the page's reader field.
 class PageReader {
@@ -407,17 +417,23 @@ class PageReader {
   }
 
   async read(url: string, options: PageOptions): Promise<Page> {
+    // Crawl4AI 0.9.5 and later refuse JavaScript waits from API clients.
+    if (this.crawl4ai && !this.crawl4aiDown && options.waitFor?.startsWith("js:")) {
+      const error = new WebError("invalid_input", "Crawl4AI does not accept --wait-for js: from API clients. Use css:SELECTOR, or read with Browserless.");
+      if (!this.browserless) throw error;
+      this.fallback(error, "Crawl4AI does not accept --wait-for js:");
+    }
     let failure = this.crawl4aiDown;
     if (this.crawl4ai && !this.crawl4aiDown) {
       try {
         return { ...(await fetchPage(this.crawl4ai[0], this.crawl4ai[1], url, options)), reader: "crawl4ai" };
       } catch (error) {
-        if (!(error instanceof WebError) || !this.browserless) throw error;
+        if (!(error instanceof WebError) || !this.browserless || error.code === "out_of_scope") throw error;
         failure = error;
-        if (SERVICE_FAILURES.has(error.code)) {
+        if (serviceFailed(error, options.endpoint)) {
           this.fallback(error, "Crawl4AI failed (" + described(error) + ")");
         } else {
-          this.warnings.push("Crawl4AI could not read " + url + " (" + described(error) + "); Browserless read it instead.");
+          this.warnings.push("Crawl4AI could not read " + url + " (" + described(error) + "); trying Browserless instead.");
         }
       }
     }
@@ -445,29 +461,27 @@ function readerMode(flag: ReaderMode | undefined): ReaderMode {
 }
 
 // 0.9.5 rejects simulate_user, override_navigator and magic from API clients.
-// device_type on the UA generator 500s on the running server. These fields are the ones it accepts.
+// No user_agent_mode: "random" claims old Chrome versions on Windows, while the server's default
+// User-Agent matches the Chromium that really runs.
 const STEALTH_BROWSER: Json = {
   type: "BrowserConfig",
   params: {
     enable_stealth: true,
     viewport_width: 1920,
     viewport_height: 1080,
-    user_agent_mode: "random",
   },
 };
 
 function crawlRequest(url: string, options: PageOptions): Json {
-  const request: Json = { urls: [url], browser_config: STEALTH_BROWSER };
-  const params: Json = {};
+  // The server's default page load limit is 60 s, the same as the request timeout. 30 s (as for
+  // Browserless) plus the 20 s wait below lets the server report a slow page itself.
+  const params: Json = { page_timeout: 30_000 };
   if (options.cssSelector) params.css_selector = options.cssSelector;
   if (options.waitFor) {
     params.wait_for = options.waitFor;
-    // The server's default wait is 60 s, the same as the request timeout, so a missing element read as a
-    // transport timeout. 20 s (as for Browserless) lets the server report "Wait condition failed" itself.
     params.wait_for_timeout = 20_000;
   }
-  if (Object.keys(params).length) request.crawler_config = { type: "CrawlerRunConfig", params };
-  return request;
+  return { urls: [url], browser_config: STEALTH_BROWSER, crawler_config: { type: "CrawlerRunConfig", params } };
 }
 
 async function crawlBatch(base: string, token: string, url: string, options: PageOptions): Promise<Json> {
@@ -511,7 +525,7 @@ async function markdownPage(base: string, token: string, url: string, options: P
   if (response.success !== true) throw new WebError("crawl_failed", "Crawl4AI /md reported an unsuccessful page.", {}, failureDetails(response));
   const markdown = response.markdown;
   if (typeof markdown !== "string" || !markdown.trim()) {
-    const hint = options.filter === "llm" ? " The llm filter needs an LLM provider configured on the Crawl4AI server." : "";
+    const hint = options.filter === "bm25" ? " Nothing on the page may match --query." : "";
     throw new WebError("empty_content", "Crawl4AI /md returned no meaningful Markdown." + hint);
   }
   return toPage(url, validUrl(response.url, "invalid_response"), "", markdown, [], options);
@@ -534,12 +548,17 @@ function toPage(requestedUrl: string, url: string, title: string, markdown: stri
 async function fetchPage(base: string, token: string, url: string, options: PageOptions): Promise<Page> {
   if (options.endpoint === "md") return markdownPage(base, token, url, options);
   const result = options.endpoint === "stream" ? await crawlStream(base, token, url, options) : await crawlBatch(base, token, url, options);
-  const status = result.status_code;
+  // Checked before the status, so a failed page outside the scope does not reach the fallback.
+  if (options.scope && typeof result.redirected_url === "string" && /^https?:/i.test(result.redirected_url)) {
+    requireScope(options.scope, validUrl(result.redirected_url, "invalid_response"));
+  }
+  // After a redirect status_code is the first hop (301) and redirected_status_code the page itself.
+  const status = result.redirected_status_code ?? result.status_code;
   if (
     result.success !== true ||
     (status !== undefined && status !== null && (!Number.isInteger(status) || (status as number) < 200 || (status as number) >= 300))
   ) {
-    throw new WebError("crawl_failed", "Crawl4AI reported an unsuccessful page.", {}, failureDetails(result));
+    throw new WebError("crawl_failed", "Crawl4AI reported an unsuccessful page.", {}, failureDetails({ ...result, status_code: status }));
   }
   const returnedUrl = validUrl(result.url, "invalid_response");
   const final = result.redirected_url;
@@ -549,9 +568,9 @@ async function fetchPage(base: string, token: string, url: string, options: Page
     throw new WebError("invalid_response", "Crawl4AI returned no meaningful Markdown.");
   }
   const metadata = result.metadata === undefined || result.metadata === null ? {} : result.metadata;
-  if (!isObject(metadata) || (metadata.title !== undefined && typeof metadata.title !== "string")) {
-    throw new WebError("invalid_response", "Crawl4AI page metadata is malformed.");
-  }
+  // A page without a title has title null.
+  const title = isObject(metadata) ? metadata.title ?? "" : undefined;
+  if (typeof title !== "string") throw new WebError("invalid_response", "Crawl4AI page metadata is malformed.");
   const linkGroups = result.links;
   if (!isObject(linkGroups)) throw new WebError("invalid_response", "Crawl4AI page links must be an object.");
   const links: string[] = [];
@@ -575,7 +594,7 @@ async function fetchPage(base: string, token: string, url: string, options: Page
       }
     }
   }
-  return toPage(url, finalUrl, (metadata.title as string | undefined) ?? "", rawMarkdown, links, options);
+  return toPage(url, finalUrl, title, rawMarkdown, links, options);
 }
 
 function scopeKey(value: string): [string, string] {
@@ -601,6 +620,10 @@ export function inScope(seed: string, candidate: string): boolean {
   );
 }
 
+function requireScope(seed: string, url: string) {
+  if (!inScope(seed, url)) throw new WebError("out_of_scope", "Crawled page redirected outside the seed origin or path subtree.");
+}
+
 async function crawl(reader: PageReader, seed: string, options: PageOptions & { maxPages: number; maxDepth: number }, warnings: string[]): Promise<Json> {
   const queue: [string, number][] = [[seed, 0]];
   const seen = new Set([seed]);
@@ -610,10 +633,8 @@ async function crawl(reader: PageReader, seed: string, options: PageOptions & { 
     const [url, depth] = queue.shift()!;
     let current: Page;
     try {
-      current = await reader.read(url, options);
-      if (!inScope(seed, current.url)) {
-        throw new WebError("out_of_scope", "Crawled page redirected outside the seed origin or path subtree.");
-      }
+      current = await reader.read(url, { ...options, scope: seed });
+      requireScope(seed, current.url);
     } catch (error) {
       if (error instanceof WebError) Object.assign(error.context, { pages, warnings, complete: false });
       throw error;
@@ -634,37 +655,24 @@ async function crawl(reader: PageReader, seed: string, options: PageOptions & { 
   return { ok: true, pages, complete: !limited, warnings };
 }
 
-// /llm/{url:path} crawls the page server-side and answers with the server's LLM provider.
-async function ask(base: string, token: string, url: string, question: string): Promise<Json> {
-  const response = await requestJson(
-    base + "/llm/" + encodeURIComponent(url) + "?" + new URLSearchParams({ q: question }),
-    "Crawl4AI /llm",
-    token,
-  );
-  if (typeof response.answer !== "string" || !response.answer.trim()) {
-    throw new WebError("empty_content", "Crawl4AI /llm returned no answer.");
-  }
-  return { ok: true, url, question, answer: response.answer };
-}
-
-const COMMANDS = ["search", "research", "fetch", "crawl", "ask"] as const;
+const COMMANDS = ["search", "research", "fetch", "crawl"] as const;
 type Command = (typeof COMMANDS)[number];
 
-const USAGE = `usage: web.ts {search,research,fetch,crawl,ask} ...
+const USAGE = `usage: web.ts {search,research,fetch,crawl} ...
 
   search QUERY [--limit 1-20 (default 5)]
   research QUERY [--limit 1-20 (default 3)] [page options]
   fetch URL [URL ...] [page options]
   crawl URL [--max-pages 1-100 (default 5)] [--max-depth 0-10 (default 1)] [page options]
-  ask URL QUESTION   (Crawl4AI /llm, needs an LLM provider on the server)
 
 page options:
   --reader auto|crawl4ai|browserless (default STEALTH_SEARCH_READER, else auto:
       Crawl4AI first, Browserless as fallback when BROWSERLESS_API_URL is set)
   --endpoint crawl|stream|md (default crawl; crawl command: crawl|stream; Crawl4AI only)
   --max-chars 1-200000 (default 16000)
-  --css-selector SELECTOR, --wait-for CONDITION   (crawl and stream only)
-  --filter fit|raw|bm25|llm (md only, default fit), --query TEXT (md with bm25 or llm)`;
+  --css-selector SELECTOR   (crawl and stream only)
+  --wait-for css:SELECTOR   (crawl and stream only; js:EXPRESSION needs Browserless)
+  --filter fit|raw|bm25 (md only, default fit), --query TEXT (md with bm25)`;
 
 function boundedInteger(name: string, value: string | undefined, fallback: number, minimum: number, maximum: number): number {
   if (value === undefined) return fallback;
@@ -687,7 +695,7 @@ export function parseCommandLine(argv: string[]): Args | "help" {
   if (!COMMANDS.includes(command)) throw new UsageError("choose a command: " + COMMANDS.join(", "));
   const options: Record<string, { type: "string" | "boolean"; short?: string }> = { help: { type: "boolean", short: "h" } };
   if (command === "search" || command === "research") options.limit = { type: "string" };
-  if (command !== "search" && command !== "ask") {
+  if (command !== "search") {
     options.reader = { type: "string" };
     options.endpoint = { type: "string" };
     options.filter = { type: "string" };
@@ -709,9 +717,9 @@ export function parseCommandLine(argv: string[]): Args | "help" {
   const values = parsed.values as Record<string, string | boolean | undefined>;
   if (values.help) return "help";
   const positionals = parsed.positionals;
-  if (command === "fetch" ? positionals.length < 1 : positionals.length !== (command === "ask" ? 2 : 1)) {
+  if (command === "fetch" ? positionals.length < 1 : positionals.length !== 1) {
     throw new UsageError(
-      command === "fetch" ? "fetch needs at least one URL" : command === "ask" ? "ask needs a URL and a question" : command + " needs exactly one argument",
+      command === "fetch" ? "fetch needs at least one URL" : command + " needs exactly one argument",
     );
   }
   const text = (name: string) => values[name] as string | undefined;
@@ -728,7 +736,7 @@ export function parseCommandLine(argv: string[]): Args | "help" {
       throw new UsageError("--css-selector and --wait-for are not supported by --endpoint md");
     }
     if (filter !== undefined && !MD_FILTERS.includes(filter)) throw new UsageError("argument --filter: choose " + MD_FILTERS.join(", "));
-    if (query !== undefined && filter !== "bm25" && filter !== "llm") throw new UsageError("--query needs --filter bm25 or llm");
+    if (query !== undefined && filter !== "bm25") throw new UsageError("--query needs --filter bm25");
   } else if (filter !== undefined || query !== undefined) {
     throw new UsageError("--filter and --query need --endpoint md");
   }
@@ -740,7 +748,7 @@ export function parseCommandLine(argv: string[]): Args | "help" {
     maxPages: boundedInteger("max-pages", text("max-pages"), 5, 1, 100),
     maxDepth: boundedInteger("max-depth", text("max-depth"), 1, 0, 10),
     cssSelector: text("css-selector"),
-    waitFor: text("wait-for"),
+    waitFor: text("wait-for")?.trim(),
     endpoint,
     filter,
     query,
@@ -751,12 +759,6 @@ export function parseCommandLine(argv: string[]): Args | "help" {
 async function run(args: Args): Promise<Json> {
   const searchBase = args.command === "search" || args.command === "research" ? endpoint("SEARXNG_URL") : undefined;
   const query = args.positionals[0]!;
-  if (args.command === "ask") {
-    const [base, token] = crawlCredentials();
-    const question = args.positionals[1]!;
-    if (!question.trim()) throw new WebError("invalid_query", "Question must not be empty.");
-    return ask(base, token, validUrl(query), question);
-  }
   if (args.command === "search") {
     if (!query.trim()) throw new WebError("invalid_query", "Search query must not be empty.");
     return search(searchBase!, query, args.limit);

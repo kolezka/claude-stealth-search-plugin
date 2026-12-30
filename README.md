@@ -23,7 +23,7 @@ For Claude Code, there is no MCP server, extra API key or dependency to install.
 | You need | What it's for |
 | --- | --- |
 | **Your own SearXNG**, with JSON output enabled (`search.formats` includes `json`) | Finding pages |
-| **Your own Crawl4AI server** (0.9.5 compatible API: `/crawl`, `/crawl/stream`, `/md`, `/llm`) and its API token | Opening and rendering pages |
+| **Your own Crawl4AI server** (0.9.5 or newer: `/crawl`, `/crawl/stream`, `/md`) and its API token | Opening and rendering pages |
 | Optional: **your own Browserless** (v2, `/function`), with or without a token | Fallback or replacement page reader |
 | [Bun](https://bun.sh/) on your `PATH` | Running the plugin |
 | Claude Code 2.1.319 or newer | Loading the plugin |
@@ -111,14 +111,13 @@ bun scripts/web.ts research 'self-hosted search engines' --limit 3
 bun scripts/web.ts crawl 'https://example.com/docs/' --max-pages 5 --max-depth 1
 bun scripts/web.ts fetch 'https://example.com/app' --endpoint stream
 bun scripts/web.ts fetch 'https://example.com/docs/page' --endpoint md --filter bm25 --query 'install'
-bun scripts/web.ts ask 'https://example.com/docs/page' 'Which versions are supported?'
 ```
 
-`search` needs only `SEARXNG_URL`. `fetch` and `crawl` need a page reader (see below). `ask` needs `CRAWL4AI_API_URL` and `CRAWL4AI_API_TOKEN`. `research` needs SearXNG and a reader. Run `bun scripts/web.ts --help` for every option.
+`search` needs only `SEARXNG_URL`. `fetch` and `crawl` need a page reader (see below). `research` needs SearXNG and a reader. Run `bun scripts/web.ts --help` for every option.
 
-`--endpoint` picks the Crawl4AI API that reads the page: `crawl` (batch, default), `stream` (`/crawl/stream`) or `md` (`/md`, with `--filter fit|raw|bm25|llm` and `--query`). `md` returns no title or links, so `crawl` accepts only `crawl` and `stream`. `ask` uses `/llm`, which needs an LLM provider configured on the Crawl4AI server; without one the server returns HTTP 500 and the command fails. An empty Markdown body or answer is reported as `empty_content`, never as a page.
+`--endpoint` picks the Crawl4AI API that reads the page: `crawl` (batch, default), `stream` (`/crawl/stream`) or `md` (`/md`, with `--filter fit|raw|bm25`; `--query` works with `bm25`). `md` returns no title or links, so `crawl` accepts only `crawl` and `stream`. `bm25` keeps only the parts that contain the query words, so it can return a single heading. An empty Markdown body is reported as `empty_content`, never as a page. `/md` does not report the page's HTTP status or final URL, so a 404 page with text looks like a normal page; use `crawl` when that matters.
 
-`crawl` and `stream` always ask for a stealth browser: playwright-stealth, a 1920x1080 viewport, and a fresh user agent. The server rejects `simulate_user`, `override_navigator` and `magic` from API clients, so those stay on the server config. `/md` and `/llm` cannot take a browser config. A failed read puts `status_code` and `error_message` on `error` when the server sent them.
+`crawl` and `stream` always ask for a stealth browser: playwright-stealth and a 1920x1080 viewport. The user agent is the server's own, which matches its Chromium. The server rejects `simulate_user`, `override_navigator` and `magic` from API clients, so those stay on the server config. `/md` cannot take a browser config. After a redirect, the status of the final page decides whether the read worked. A failed read puts `status_code` and `error_message` on `error` when the server sent them.
 
 ### Browserless
 
@@ -136,9 +135,9 @@ export STEALTH_SEARCH_READER=auto         # auto (default), crawl4ai or browserl
 | `crawl4ai` | Only Crawl4AI. Never falls back. |
 | `browserless` | Only Browserless. Crawl4AI settings are not needed. |
 
-`--reader` on `fetch`, `research` and `crawl` overrides `STEALTH_SEARCH_READER` for one command. Each page has a `reader` field. Each switch adds a line to `warnings` with the Crawl4AI error. If Crawl4AI is unreachable, misconfigured or returns an HTTP error, the rest of that command goes straight to Browserless. If only one page fails, the next page tries Crawl4AI again. If Browserless fails too, the error includes the Crawl4AI failure in `fallback_from`. An out-of-scope redirect during a crawl never triggers a fallback.
+`--reader` on `fetch`, `research` and `crawl` overrides `STEALTH_SEARCH_READER` for one command. Each page has a `reader` field. Each switch adds a line to `warnings` with the Crawl4AI error. If Crawl4AI is unreachable, misconfigured or returns an HTTP error, the rest of that command goes straight to Browserless. If only one page fails (including HTTP 400, and 502 from `/md`), the next page tries Crawl4AI again. If Browserless fails too, the error includes the Crawl4AI failure in `fallback_from`. An out-of-scope redirect during a crawl never triggers a fallback.
 
-Browserless supports `--css-selector` and `--wait-for` (`css:SELECTOR` or `js:EXPRESSION`) but not `--endpoint stream|md`, `--filter` or `--query`. `ask` always uses Crawl4AI.
+Browserless supports `--css-selector` and `--wait-for` (`css:SELECTOR` or `js:EXPRESSION`) but not `--endpoint stream|md`, `--filter` or `--query`. Crawl4AI refuses `js:` waits from API clients, so in `auto` mode a command with one reads through Browserless, and without Browserless it fails with `invalid_input`.
 
 Every command prints JSON. Success has `"ok": true`. A failure has `"ok": false` and an `error` object, and exits with code 1. Bad arguments exit with code 2.
 
@@ -147,7 +146,7 @@ Every command prints JSON. Success has `"ok": true`. A failure has `"ok": false`
 
 - Defaults: 5 search results, 3 research results, 5 crawl pages, depth 1, 16,000 Markdown characters per page.
 - Maximums: 20 results or fetch URLs, 100 crawl pages, depth 10, 200,000 characters per page.
-- Responses over 8 MiB fail. Each request times out after 60 seconds. Browserless gives a page 30 seconds to load.
+- Responses over 8 MiB fail. Each request times out after 60 seconds. Both readers give a page 30 seconds to load, and `--wait-for` another 20.
 - API redirects are refused, so the token can't be forwarded to another host.
 - A crawl stays on the starting site and path. Hitting a limit gives `complete: false` and a warning. If a crawl fails partway, the error output still includes the pages collected so far.
 - Final page URLs are checked, but Crawl4AI may already have followed a browser redirect by then. This is not SSRF protection.
