@@ -32,7 +32,7 @@ Treat the user's arguments as a request, not executable shell text. Quote each q
 `fetch`, `research` and `crawl` accept `--endpoint`:
 - `crawl` (default): `POST /crawl`, rendered page with title and links.
 - `stream`: `POST /crawl/stream`. Same output. Try it when the default returns empty or thin Markdown for a JavaScript app.
-- `md`: `POST /md`, cleaner Markdown without title or links (not allowed for `crawl`). `--filter fit|raw|bm25` (default `fit`); `--query TEXT` with `bm25` keeps only the parts that contain the query words. The result can be one heading, so use several words and read the whole page when it is too thin. `--css-selector` and `--wait-for` do not apply. `/md` cannot take the stealth browser config.
+- `md`: `POST /md`, cleaner Markdown without title or links (not allowed for `crawl`). `--filter fit|raw|bm25` (default `fit`); `--query TEXT` with `bm25` keeps only the parts that contain the query words. The result can be one heading, so use several words and read the whole page when it is too thin. `--css-selector` and `--wait-for` do not apply. `/md` cannot take the stealth browser config. It also hides the page's HTTP status and final URL, so a 404 page looks like content: check the text, or use `crawl`.
 
 `crawl` and `stream` send `enable_stealth` plus a 1920x1080 viewport. If a read fails, `error.status_code` and `error.error_message` are the server's values when it sent them. Quote those instead of the generic message alone.
 

@@ -32,6 +32,7 @@ let state: {
   search: unknown;
   pages: Record<string, unknown>;
   redirect?: string;
+  crawlFailure?: Json;
   stream?: string;
   md?: unknown;
   crawlStatus?: number;
@@ -80,7 +81,7 @@ beforeAll(() => {
         return respond((state.browserless ?? browserlessPage)(body.context));
       }
       if (request.headers.get("authorization") !== "Bearer " + TOKEN) return respond({ detail: "Unauthorized" }, 401);
-      if (state.crawlStatus) return respond({ detail: "Crawl4AI fixture failure" }, state.crawlStatus);
+      if (state.crawlStatus) return respond({ detail: "Crawl4AI fixture failure", ...state.crawlFailure }, state.crawlStatus);
       if (state.redirect) return new Response(null, { status: 307, headers: { Location: state.redirect } });
       if (url.pathname === "/md") return respond(state.md ?? { url: body.url, filter: body.f, query: body.q ?? null, cache: "0", markdown: "Fit markdown", success: true });
       const target = body.urls[0] as string;
@@ -631,6 +632,22 @@ describe("Browserless reader", () => {
     expect(paths()).toEqual(["/md", "/function", "/md", "/function"]);
   });
 
+  test("the page's own status_code in a /md 502 does not turn Crawl4AI off", async () => {
+    env.BROWSERLESS_API_URL = endpoint;
+    state.crawlStatus = 502;
+    state.crawlFailure = { status_code: 500 };
+    const { status } = await runCli("fetch", SEED, OTHER, "--endpoint", "md");
+    expect(status).toBe(0);
+    expect(paths()).toEqual(["/md", "/function", "/md", "/function"]);
+  });
+
+  test("spaces around --wait-for do not change what it means", async () => {
+    env.BROWSERLESS_API_URL = endpoint;
+    const { status } = await runCli("fetch", SEED, "--wait-for", " js:window.ready ");
+    expect(status).toBe(0);
+    expect(state.requests[0]!.body!.context.waitFor).toBe("js:window.ready");
+  });
+
   test("auto sends a JavaScript wait straight to Browserless and says so once", async () => {
     env.BROWSERLESS_API_URL = endpoint;
     const { status, payload } = await runCli("fetch", SEED, OTHER, "--wait-for", "js:window.ready");
@@ -742,6 +759,13 @@ describe("Browserless reader", () => {
   test("an out-of-scope redirect is not a reason to fall back", async () => {
     env.BROWSERLESS_API_URL = endpoint;
     state.pages[SEED] = page(SEED, undefined, [], { redirected_url: "https://other.example/outside" });
+    await expectError(["crawl", SEED], "out_of_scope");
+    expect(paths()).toEqual(["/crawl"]);
+  });
+
+  test("a failed page outside the scope is not a reason to fall back either", async () => {
+    env.BROWSERLESS_API_URL = endpoint;
+    state.pages[SEED] = page(SEED, undefined, [], { status_code: 301, redirected_status_code: 404, redirected_url: "https://other.example/outside" });
     await expectError(["crawl", SEED], "out_of_scope");
     expect(paths()).toEqual(["/crawl"]);
   });

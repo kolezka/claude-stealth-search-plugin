@@ -115,7 +115,7 @@ bun scripts/web.ts fetch 'https://example.com/docs/page' --endpoint md --filter 
 
 `search` needs only `SEARXNG_URL`. `fetch` and `crawl` need a page reader (see below). `research` needs SearXNG and a reader. Run `bun scripts/web.ts --help` for every option.
 
-`--endpoint` picks the Crawl4AI API that reads the page: `crawl` (batch, default), `stream` (`/crawl/stream`) or `md` (`/md`, with `--filter fit|raw|bm25`; `--query` works with `bm25`). `md` returns no title or links, so `crawl` accepts only `crawl` and `stream`. `bm25` keeps only the parts that contain the query words, so it can return a single heading. An empty Markdown body is reported as `empty_content`, never as a page.
+`--endpoint` picks the Crawl4AI API that reads the page: `crawl` (batch, default), `stream` (`/crawl/stream`) or `md` (`/md`, with `--filter fit|raw|bm25`; `--query` works with `bm25`). `md` returns no title or links, so `crawl` accepts only `crawl` and `stream`. `bm25` keeps only the parts that contain the query words, so it can return a single heading. An empty Markdown body is reported as `empty_content`, never as a page. `/md` does not report the page's HTTP status or final URL, so a 404 page with text looks like a normal page; use `crawl` when that matters.
 
 `crawl` and `stream` always ask for a stealth browser: playwright-stealth and a 1920x1080 viewport. The user agent is the server's own, which matches its Chromium. The server rejects `simulate_user`, `override_navigator` and `magic` from API clients, so those stay on the server config. `/md` cannot take a browser config. After a redirect, the status of the final page decides whether the read worked. A failed read puts `status_code` and `error_message` on `error` when the server sent them.
 

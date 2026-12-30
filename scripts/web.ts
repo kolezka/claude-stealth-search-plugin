@@ -37,6 +37,7 @@ interface PageOptions {
   filter?: MdFilter;
   query?: string;
   reader?: ReaderMode;
+  scope?: string; // The seed URL of a crawl. A page that ends outside it is refused.
 }
 
 export class WebError extends Error {
@@ -45,6 +46,7 @@ export class WebError extends Error {
     message: string,
     readonly context: Json = {},
     readonly details: Json = {},
+    readonly httpStatus?: number, // The service's own answer; details.status_code can be the page's.
   ) {
     super(message);
   }
@@ -151,6 +153,7 @@ async function request(url: string, service: string, token?: string, data?: unkn
         service + " returned HTTP " + response.status + ". Redirects are not followed; check the endpoint and credentials.",
         {},
         failureDetails(payload, response.status),
+        response.status,
       );
     }
     return await readCapped(response, service);
@@ -380,7 +383,7 @@ const SERVICE_FAILURES = new Set(["configuration_error", "transport_error", "htt
 // A 400 rejects this one request (a blocked URL, a refused option), and /md answers 502 when it could
 // not read the page. The next page can still work.
 function serviceFailed(error: WebError, endpoint: Endpoint): boolean {
-  const status = error.details.status_code;
+  const status = error.httpStatus;
   return SERVICE_FAILURES.has(error.code) && status !== 400 && !(endpoint === "md" && status === 502);
 }
 
@@ -415,7 +418,7 @@ class PageReader {
 
   async read(url: string, options: PageOptions): Promise<Page> {
     // Crawl4AI 0.9.5 and later refuse JavaScript waits from API clients.
-    if (this.crawl4ai && !this.crawl4aiDown && options.waitFor?.trim().startsWith("js:")) {
+    if (this.crawl4ai && !this.crawl4aiDown && options.waitFor?.startsWith("js:")) {
       const error = new WebError("invalid_input", "Crawl4AI does not accept --wait-for js: from API clients. Use css:SELECTOR, or read with Browserless.");
       if (!this.browserless) throw error;
       this.fallback(error, "Crawl4AI does not accept --wait-for js:");
@@ -425,12 +428,12 @@ class PageReader {
       try {
         return { ...(await fetchPage(this.crawl4ai[0], this.crawl4ai[1], url, options)), reader: "crawl4ai" };
       } catch (error) {
-        if (!(error instanceof WebError) || !this.browserless) throw error;
+        if (!(error instanceof WebError) || !this.browserless || error.code === "out_of_scope") throw error;
         failure = error;
         if (serviceFailed(error, options.endpoint)) {
           this.fallback(error, "Crawl4AI failed (" + described(error) + ")");
         } else {
-          this.warnings.push("Crawl4AI could not read " + url + " (" + described(error) + "); Browserless read it instead.");
+          this.warnings.push("Crawl4AI could not read " + url + " (" + described(error) + "); trying Browserless instead.");
         }
       }
     }
@@ -545,6 +548,10 @@ function toPage(requestedUrl: string, url: string, title: string, markdown: stri
 async function fetchPage(base: string, token: string, url: string, options: PageOptions): Promise<Page> {
   if (options.endpoint === "md") return markdownPage(base, token, url, options);
   const result = options.endpoint === "stream" ? await crawlStream(base, token, url, options) : await crawlBatch(base, token, url, options);
+  // Checked before the status, so a failed page outside the scope does not reach the fallback.
+  if (options.scope && typeof result.redirected_url === "string" && /^https?:/i.test(result.redirected_url)) {
+    requireScope(options.scope, validUrl(result.redirected_url, "invalid_response"));
+  }
   // After a redirect status_code is the first hop (301) and redirected_status_code the page itself.
   const status = result.redirected_status_code ?? result.status_code;
   if (
@@ -613,6 +620,10 @@ export function inScope(seed: string, candidate: string): boolean {
   );
 }
 
+function requireScope(seed: string, url: string) {
+  if (!inScope(seed, url)) throw new WebError("out_of_scope", "Crawled page redirected outside the seed origin or path subtree.");
+}
+
 async function crawl(reader: PageReader, seed: string, options: PageOptions & { maxPages: number; maxDepth: number }, warnings: string[]): Promise<Json> {
   const queue: [string, number][] = [[seed, 0]];
   const seen = new Set([seed]);
@@ -622,10 +633,8 @@ async function crawl(reader: PageReader, seed: string, options: PageOptions & { 
     const [url, depth] = queue.shift()!;
     let current: Page;
     try {
-      current = await reader.read(url, options);
-      if (!inScope(seed, current.url)) {
-        throw new WebError("out_of_scope", "Crawled page redirected outside the seed origin or path subtree.");
-      }
+      current = await reader.read(url, { ...options, scope: seed });
+      requireScope(seed, current.url);
     } catch (error) {
       if (error instanceof WebError) Object.assign(error.context, { pages, warnings, complete: false });
       throw error;
@@ -739,7 +748,7 @@ export function parseCommandLine(argv: string[]): Args | "help" {
     maxPages: boundedInteger("max-pages", text("max-pages"), 5, 1, 100),
     maxDepth: boundedInteger("max-depth", text("max-depth"), 1, 0, 10),
     cssSelector: text("css-selector"),
-    waitFor: text("wait-for"),
+    waitFor: text("wait-for")?.trim(),
     endpoint,
     filter,
     query,
